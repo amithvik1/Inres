@@ -387,6 +387,8 @@ After changing extension files during development, use **Reload** on the Inres c
 ```text
 Inres/
 ├── manifest.json
+├── pages.js
+├── test.js
 ├── popup.html
 ├── popup.js
 ├── popup.css

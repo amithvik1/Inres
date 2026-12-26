@@ -69,23 +69,6 @@
       });
     } catch {}
 
-    try {
-      chrome.tabs.query(
-        { url: "*://*.instagram.com/*" },
-        (tabs) => {
-          if (!tabs || !tabs.length) return;
-
-          tabs.forEach((tab) => {
-            chrome.tabs
-              .sendMessage(tab.id, {
-                type: "RE_SETTINGS_UPDATED",
-                settings
-              })
-              .catch(() => {});
-          });
-        }
-      );
-    } catch {}
   }
 
   autoNextToggle.addEventListener("change", () => {

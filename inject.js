@@ -174,16 +174,7 @@
     }
   }
 
-  function isReelsPage() {
-    const p = location.pathname.toLowerCase().replace(/\/+$/, "");
-
-    return (
-      p === "" ||
-      p === "/" ||
-      p.includes("reel") ||
-      p.startsWith("/p/")
-    );
-  }
+  const isReelsPage = () => reIsReelsPath(location.pathname);
 
   function videoContainsPoint(video, x, y) {
     if (!video || !video.isConnected) return false;
@@ -474,20 +465,8 @@
     true
   );
 
-  window.addEventListener(
-    "blur",
-    stopHoldSpeed
-  );
-
-  document.addEventListener(
-    "visibilitychange",
-    () => {
-      if (document.hidden) {
-        stopHoldSpeed();
-      }
-    },
-    true
-  );
+  // nativeAdd: the patch above silences blur listeners while keepPlaying is on
+  nativeAdd.call(window, "blur", stopHoldSpeed);
 
   document.addEventListener(
     "pause",
@@ -545,13 +524,4 @@
     );
   } catch {}
 
-  const nativePlay = HTMLMediaElement.prototype.play;
-
-  HTMLMediaElement.prototype.play = function () {
-    try {
-      navigator.mediaSession.playbackState = "playing";
-    } catch {}
-
-    return nativePlay.apply(this, arguments);
-  };
 })();

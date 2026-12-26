@@ -23,6 +23,13 @@
   will-change: transform, opacity !important;
 }
 
+/* blur is costly to composite, so only while the bar can be seen */
+.re-reel-controls:not(.re-visible),
+.re-reel-controls.re-scrolling {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
 .re-reel-controls.re-visible {
   opacity: 1 !important;
   pointer-events: auto !important;
@@ -36,20 +43,7 @@
   transition: opacity 0.12s ease-out !important;
 }
 
-.re-reel-controls .re-progress-row,
-.re-reel-controls .re-progress-container,
-.re-reel-controls .re-progress,
-.re-reel-controls .re-progress-track,
-.re-reel-controls .re-progress-bg {
-  pointer-events: auto !important;
-}
-
-.re-reel-controls .re-progress-row {
-  pointer-events: auto !important;
-}
-
 .re-reel-controls .re-progress {
-  pointer-events: auto !important;
   touch-action: none !important;
 }
 

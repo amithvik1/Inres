@@ -24,6 +24,7 @@
         "https://www.instagram.com/*"
       ],
       "js": [
+        "pages.js",
         "inject.js"
       ],
       "world": "MAIN",
@@ -34,6 +35,7 @@
         "https://www.instagram.com/*"
       ],
       "js": [
+        "pages.js",
         "content.js"
       ],
       "run_at": "document_idle",

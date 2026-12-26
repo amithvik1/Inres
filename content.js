@@ -39,7 +39,10 @@
   let scrollTimeout = null;
   let wheelAccum = 0;
   let wheelResetTimer = null;
-  let forwardLockUntil = 0;
+  let wheelStepped = false;
+  let unlockTimer = null;
+  let lockedScroller = null;
+  let lastTickAt = 0;
   const SCROLL_SETTLE_MS = 160;
 
   // last values written to the controls, so unchanged values don't touch the DOM
@@ -54,10 +57,11 @@
   const playIcon = `<svg viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`;
   const pauseIcon = `<svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>`;
 
-  const isReelsPage = () => {
-    const p = location.pathname.toLowerCase().replace(/\/+$/, "");
-    return p === "" || p === "/" || p.includes("reel") || p.startsWith("/p/");
-  };
+  const isReelsPage = () => reIsReelsPath(location.pathname);
+
+  // More than half on screen (or filling half the screen, for very tall videos).
+  const isMostlyVisible = (r) =>
+    Math.min(r.bottom, innerHeight) - Math.max(r.top, 0) > Math.min(r.height, innerHeight) / 2;
 
   // ---- settings ----
 
@@ -98,10 +102,6 @@
     if (area === "local" && changes[STORAGE_KEY]) setSettings(changes[STORAGE_KEY].newValue);
   });
 
-  chrome.runtime?.onMessage?.addListener((msg) => {
-    if (msg?.type === "RE_SETTINGS_UPDATED" && msg.settings) setSettings(msg.settings);
-  });
-
   function configureVideo(v) {
     try {
       if (root.dataset.reHoldSpeeding !== "true" && v.playbackRate !== settings.speed) {
@@ -124,15 +124,6 @@
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   }
 
-  function findReelCard(video) {
-    return (
-      video.closest("article") ||
-      video.closest('div[role="presentation"]') ||
-      video.parentElement?.parentElement ||
-      video.parentElement
-    );
-  }
-
   function getAllVideos() {
     return [...document.querySelectorAll("video")].filter((v) => {
       if (!v.isConnected) return false;
@@ -150,7 +141,7 @@
     const mid = innerHeight / 2;
     const vs = all
       .map((v) => ({ v, r: v.getBoundingClientRect() }))
-      .filter(({ r }) => r.bottom > 0 && r.top < innerHeight)
+      .filter(({ r }) => isMostlyVisible(r))
       .sort((a, b) => Math.abs((a.r.top + a.r.bottom) / 2 - mid) - Math.abs((b.r.top + b.r.bottom) / 2 - mid))
       .map(({ v }) => v);
 
@@ -160,7 +151,8 @@
   // ---- auto-next ----
 
   function scrollToNextReel(video) {
-    if (!settings.autoNext || !isReelsPage()) return;
+    // the home feed is not auto-scrolled, and a seek near the end must not jump away
+    if (!settings.autoNext || isSeeking || !isReelsPage() || location.pathname === "/") return;
     const now = Date.now();
     if (lastScrollVideo === video && now - lastScrollTime < 1500) return;
     lastScrollVideo = video;
@@ -169,36 +161,34 @@
     stepReel(video, 1);
   }
 
-  // Moves one reel forward (dir > 0) or back (dir < 0).
-  function stepReel(video, dir) {
-    if (!video || !isReelsPage()) return;
-
-    const currentCard = findReelCard(video);
-    const articles = [...document.querySelectorAll("article, [role='presentation']")].filter((a) => {
-      const r = a.getBoundingClientRect();
-      return r.height > innerHeight * 0.4 && r.width > 200;
-    });
-
-    if (currentCard) {
-      const cr = currentCard.getBoundingClientRect();
-      const target = articles
-        .filter((a) => {
-          if (a === currentCard) return false;
-          const top = a.getBoundingClientRect().top;
-          return dir > 0 ? top > cr.top + 50 : top < cr.top - 50;
-        })
-        .sort((a, b) => {
-          const d = a.getBoundingClientRect().top - b.getBoundingClientRect().top;
-          return dir > 0 ? d : -d;
-        })[0];
-
-      if (target) {
-        target.scrollIntoView({ behavior: "smooth", block: "center" });
-        return;
-      }
+  function getScroller(el) {
+    for (let p = el.parentElement; p && p !== document.body && p !== root; p = p.parentElement) {
+      if (p.scrollHeight > p.clientHeight + 10 && /auto|scroll/.test(getComputedStyle(p).overflowY)) return p;
     }
+    return window;
+  }
 
-    window.scrollBy({ top: dir * Math.max(innerHeight * 0.85, 450), behavior: "smooth" });
+  // Moves one reel forward (dir > 0) or back (dir < 0). Returns what was scrolled.
+  function stepReel(video, dir) {
+    if (!video || !isReelsPage()) return null;
+
+    const card = video.closest("article");
+    const mid = (el) => {
+      const r = el.getBoundingClientRect();
+      return (r.top + r.bottom) / 2;
+    };
+    const from = mid(card || video);
+    const next = [...document.querySelectorAll(card ? "article" : "video")]
+      .filter((el) => el.getBoundingClientRect().height > 50 && dir * (mid(el) - from) > 50)
+      .sort((a, b) => dir * (mid(a) - mid(b)))[0];
+
+    const scroller = getScroller(video);
+    const page = scroller === window ? innerHeight * 0.85 : scroller.clientHeight;
+    scroller.scrollBy({
+      top: next ? mid(next) - from : dir * page,
+      behavior: document.hidden ? "instant" : "smooth"
+    });
+    return scroller;
   }
 
   // ---- seek bar / controls ----
@@ -337,6 +327,8 @@
     progress.addEventListener("mouseup", finishSeek);
     progress.addEventListener("touchend", finishSeek);
     progress.addEventListener("change", finishSeek);
+    progress.addEventListener("pointercancel", finishSeek);
+    progress.addEventListener("lostpointercapture", finishSeek);
 
     btnPlay.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -355,20 +347,42 @@
   }
 
   function onControlsWheel(e) {
+    if (e.ctrlKey) return; // pinch zoom
     e.preventDefault();
     e.stopPropagation();
-    if (e.ctrlKey || !activeVideo) return;
+    if (!activeVideo) return;
+
+    clearTimeout(wheelResetTimer);
+    wheelResetTimer = setTimeout(() => {
+      wheelAccum = 0;
+      wheelStepped = false;
+    }, 200);
+    if (wheelStepped) return;
 
     wheelAccum += e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
-    clearTimeout(wheelResetTimer);
-    wheelResetTimer = setTimeout(() => { wheelAccum = 0; }, 200);
-
     if (Math.abs(wheelAccum) < 40) return;
 
     const dir = wheelAccum > 0 ? 1 : -1;
-    wheelAccum = 0;
-    forwardLockUntil = Date.now() + 700; // swallow trackpad momentum so we move one reel only
-    stepReel(activeVideo, dir);
+    wheelStepped = true;
+    lockedScroller = stepReel(activeVideo, dir);
+    window.addEventListener("wheel", swallowMomentum, { capture: true, passive: false });
+    unlockAfter(700);
+  }
+
+  // Attached only right after a forwarded step: a permanent non-passive wheel
+  // listener makes WebKit wait for the page's scripts on every scroll.
+  function swallowMomentum(e) {
+    if (lockedScroller !== window && !lockedScroller?.contains(e.target) && !controls.contains(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    unlockAfter(200); // momentum is still arriving
+  }
+
+  function unlockAfter(ms) {
+    clearTimeout(unlockTimer);
+    unlockTimer = setTimeout(() => {
+      window.removeEventListener("wheel", swallowMomentum, { capture: true });
+    }, ms);
   }
 
   function resetProgressCache() {
@@ -418,6 +432,15 @@
     }
   }
 
+  // A share/comment dialog lying over the video (not the post modal that holds it).
+  function isUnderDialog(video, r) {
+    return [...document.querySelectorAll('[role="dialog"]')].some((d) => {
+      if (d.contains(video) || !d.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+      const o = d.getBoundingClientRect();
+      return o.left < r.right && o.right > r.left && o.top < r.bottom && o.bottom > r.top;
+    });
+  }
+
   function positionControls() {
     if (!controls) return;
     if (!activeVideo || !isReelsPage() || !settings.controls) {
@@ -433,6 +456,11 @@
       (r.width < 50 || r.height < 50 || r.bottom <= 0 || r.top >= innerHeight) &&
       !activeVideo.hasAttribute("data-re-pip-active")
     ) {
+      hideControls();
+      return;
+    }
+
+    if (isUnderDialog(activeVideo, r)) {
       hideControls();
       return;
     }
@@ -476,9 +504,14 @@
     video.addEventListener("timeupdate", () => {
       if (video !== activeVideo) return;
       updateProgress();
-      if (settings.autoNext && video.duration > 2 && video.currentTime >= video.duration - 0.25) {
+      if (settings.autoNext && video.duration > 2 && video.currentTime >= video.duration - 0.3 * video.playbackRate) {
         scrollToNextReel(video);
       }
+    });
+
+    // Instagram reuses video elements; loading a new clip resets the rate
+    video.addEventListener("loadedmetadata", () => {
+      if (isReelsPage()) configureVideo(video);
     });
 
     ["play", "pause", "loadedmetadata", "durationchange"].forEach((evt) => {
@@ -492,6 +525,7 @@
 
   function tick() {
     tickQueued = false;
+    lastTickAt = Date.now();
     if (!isReelsPage()) {
       hideControls();
       return;
@@ -528,9 +562,13 @@
   }
 
   function scheduleTick() {
-    if (tickQueued) return;
+    if (tickQueued || (isScrolling && !document.hidden)) return;
     tickQueued = true;
-    requestAnimationFrame(tick);
+    // at most once per 150ms; hidden tabs never run requestAnimationFrame
+    setTimeout(
+      () => (document.hidden ? tick() : requestAnimationFrame(tick)),
+      Math.max(0, lastTickAt + 150 - Date.now())
+    );
   }
 
   // ---- show/hide controls near the bottom of the reel ----
@@ -602,13 +640,14 @@
 
   // The playing video nearest the viewport centre.
   function pickVideo() {
+    if (!isReelsPage()) return null;
     const mid = innerHeight / 2;
     let best = null;
     let bestDist = Infinity;
     for (const v of document.querySelectorAll("video")) {
       if (v.paused || v.ended || v.readyState < 2) continue;
       const r = v.getBoundingClientRect();
-      if (r.width < 50 || r.height < 50 || r.bottom <= 0 || r.top >= innerHeight) continue;
+      if (r.width < 50 || r.height < 50 || !isMostlyVisible(r)) continue;
       const d = Math.abs((r.top + r.bottom) / 2 - mid);
       if (d < bestDist) {
         best = v;
@@ -683,7 +722,6 @@
 
   function exitPiP() {
     return runPip(async () => {
-      const v = pipVideo || document.pictureInPictureElement;
       pipVideo = null;
 
       for (let i = 0; i < 3 && document.pictureInPictureElement; i++) {
@@ -703,7 +741,6 @@
         if (x !== stuck) x.removeAttribute("data-re-pip-active");
       });
 
-      resume(v);
       scheduleTick();
     });
   }
@@ -724,6 +761,16 @@
     exitPiP();
   }
 
+  let closedPip = null;
+
+  document.addEventListener(
+    "play",
+    (e) => {
+      if (closedPip && document.hidden && e.target instanceof HTMLVideoElement) e.target.pause();
+    },
+    true
+  );
+
   document.addEventListener(
     "leavepictureinpicture",
     (e) => {
@@ -735,7 +782,12 @@
 
       log("left PiP");
 
-      if (!document.hidden) resume(v);
+      // pictureInPictureElement is set when PiP only moved to the next reel.
+      // "Back to tab" leaves it playing, so resume that on return; the X button pauses it first.
+      if (document.hidden && !document.pictureInPictureElement) {
+        closedPip = { video: v, wasPlaying: !v.paused };
+        v.pause();
+      }
 
       scheduleTick();
     },
@@ -766,7 +818,10 @@
     if (document.hidden) {
       awayAt = Date.now();
       enterPiP(false);
+      tick(); // a queued requestAnimationFrame would never fire now
     } else {
+      if (closedPip?.wasPlaying) resume(closedPip.video);
+      closedPip = null;
       visibleSince = Date.now();
       setTimeout(checkPip, 350);
       scheduleTick();
@@ -779,6 +834,26 @@
   });
 
   setInterval(checkPip, 1000);
+
+  // ---- one audible tab at a time ----
+
+  const otherTabs = new BroadcastChannel("re-playing");
+
+  const announce = (e) => {
+    const v = e.target;
+    if (v instanceof HTMLVideoElement && !v.paused && !v.muted && v.volume > 0 && isReelsPage()) {
+      otherTabs.postMessage(1);
+    }
+  };
+  document.addEventListener("play", announce, true);
+  document.addEventListener("volumechange", announce, true);
+
+  otherTabs.onmessage = () => {
+    if (!isReelsPage()) return;
+    document.querySelectorAll("video").forEach((v) => {
+      if (!v.muted) v.pause();
+    });
+  };
 
   // ---- wiring ----
 
@@ -822,18 +897,6 @@
       if (isMain || isReelScroller) markScrolling();
     },
     { capture: true, passive: true }
-  );
-
-  // After a wheel over the bar was forwarded, drop the rest of that wheel burst.
-  window.addEventListener(
-    "wheel",
-    (e) => {
-      if (Date.now() < forwardLockUntil) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-    },
-    { capture: true, passive: false }
   );
 
   window.addEventListener("resize", scheduleTick, { passive: true });
